@@ -1,13 +1,8 @@
 name: Download street photos
 on:
   workflow_dispatch:
-    inputs:
-      street:
-        description: Street name
-        default: High Street
-      suburb:
-        description: Suburb
-        default: Berwick
+  push:
+    paths: [streets.txt, .github/workflows/streetview.yml]
 permissions:
   contents: write
 jobs:
@@ -18,9 +13,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TOKEN: ${{ secrets.MAPILLARY_TOKEN }}
-      STREET: ${{ inputs.street }}
-      SUBURB: ${{ inputs.suburb }}
     steps:
+      - uses: actions/checkout@v4
       - shell: bash
         run: |
           cat > get.py <<'PY'
@@ -28,7 +22,8 @@ jobs:
           def get(url):
               req = urllib.request.Request(url, headers={'User-Agent': 'vic-map-downloader (' + os.environ['GH_REPO'] + ')'})
               return urllib.request.urlopen(req, timeout=120).read()
-          street, suburb, token = os.environ['STREET'].strip(), os.environ['SUBURB'].strip(), os.environ['TOKEN']
+          token = os.environ['TOKEN']
+          street, suburb = os.environ['STREET'], os.environ['SUBURB']
           q = f'[out:json][timeout:120];node["place"]["name"="{suburb}"](-39.2,140.96,-33.98,150);way["highway"]["name"="{street}"](around:3000);out geom;'
           ways = json.loads(get('https://overpass-api.de/api/interpreter?data=' + urllib.parse.quote(q)))['elements']
           if not ways: raise SystemExit(f'No street called {street} found near {suburb}. Check the spelling.')
@@ -44,7 +39,7 @@ jobs:
           for lat, lon in line:
               box = f'{lon - .0003},{lat - .00025},{lon + .0003},{lat + .00025}'
               url = ('https://graph.mapillary.com/images?access_token=' + urllib.parse.quote(token) +
-                     '&fields=id,computed_geometry,geometry,computed_compass_angle,compass_angle,captured_at,thumb_2048_url,is_pano&limit=100&bbox=' + box)
+                     '&fields=id,computed_geometry,geometry,computed_compass_angle,compass_angle,captured_at,creator,thumb_2048_url,is_pano&limit=100&bbox=' + box)
               try:
                   for im in json.loads(get(url))['data']:
                       found[im['id']] = im
@@ -57,7 +52,7 @@ jobs:
               key = (round(lat * 111000 / 12), round(lon * 87500 / 12), int(head // 90))
               if key in kept or 'thumb_2048_url' not in im: continue
               kept[key] = 1
-              out.append({'id': im['id'], 'lat': lat, 'lon': lon, 'heading': head, 'date': im.get('captured_at'), 'pano': im.get('is_pano'), 'url': im['thumb_2048_url']})
+              out.append({'id': im['id'], 'lat': lat, 'lon': lon, 'heading': head, 'date': im.get('captured_at'), 'pano': im.get('is_pano'), 'by': (im.get('creator') or {}).get('username'), 'url': im['thumb_2048_url']})
           out = out[:600]
           print(len(found), 'photos found,', len(out), 'kept')
           if not out: raise SystemExit('Mapillary has no photos on this street.')
@@ -72,7 +67,18 @@ jobs:
           name = 'streetview_' + re.sub(r'[^a-z0-9]+', '_', (street + ' ' + suburb).lower())
           open('name.txt', 'w').write(name)
           PY
-          python3 get.py
-          name=$(cat name.txt)
-          tar -cf "$name.tar" photos
-          gh release upload data "$name.tar" --clobber
+          failed=0
+          while IFS=, read -r STREET SUBURB <&3; do
+            STREET=$(echo "$STREET" | xargs); SUBURB=$(echo "$SUBURB" | xargs)
+            [ -z "$STREET" ] && continue
+            export STREET SUBURB
+            rm -rf photos name.txt
+            if python3 get.py; then
+              name=$(cat name.txt)
+              tar -cf "$name.tar" photos && gh release upload data "$name.tar" --clobber
+              rm -f "$name.tar"
+            else
+              echo "::warning::no photos for $STREET, $SUBURB"; failed=$((failed+1))
+            fi
+          done 3< streets.txt
+          echo "$failed streets had no photos"
