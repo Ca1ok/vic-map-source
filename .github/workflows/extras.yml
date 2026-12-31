@@ -1,0 +1,38 @@
+name: Download Victoria extras
+on: workflow_dispatch
+permissions:
+  contents: write
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+jobs:
+  extras:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Terrain height
+        shell: bash
+        run: |
+          mkdir dem
+          for s in 34 35 36 37 38 39 40; do for e in 140 141 142 143 144 145 146 147 148 149; do
+            n=Copernicus_DSM_COG_10_S${s}_00_E${e}_00_DEM
+            curl -sSf -o dem/$n.tif https://copernicus-dem-30m.s3.amazonaws.com/$n/$n.tif || echo "no tile $s $e (sea)"
+          done; done
+          tar -cf - dem | split -b 1500m - elevation.tar.part
+          gh release upload data elevation.tar.part* --clobber
+          rm -rf dem elevation.tar.part*
+
+      - name: City of Melbourne buildings
+        if: always()
+        shell: bash
+        run: |
+          curl -sSfL -o com_buildings.geojson https://data.melbourne.vic.gov.au/api/explore/v2.1/catalog/datasets/2023-building-footprints/exports/geojson
+          gzip -9 com_buildings.geojson
+          gh release upload data com_buildings.geojson.gz --clobber
+
+      - name: Public transport timetables
+        if: always()
+        shell: bash
+        run: |
+          curl -sSfL -o gtfs.zip https://opendata.transport.vic.gov.au/dataset/3f4e292e-7f8a-4ffe-831f-1953be0fe448/resource/8af7737c-5c9e-4022-aa98-911aa04370a7/download/gtfs.zip
+          gh release upload data gtfs.zip --clobber
