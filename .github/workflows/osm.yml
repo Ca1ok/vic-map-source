@@ -1,0 +1,207 @@
+name: Download Victoria map
+on: workflow_dispatch
+permissions:
+  contents: write
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh release view data >/dev/null 2>&1 || gh release create data --title data --notes "OpenStreetMap contributors (ODbL), Overture Maps, Copernicus DEM (ESA), Vicmap and City of Melbourne (CC BY 4.0), PTV GTFS, ambientCG (CC0), Wikimedia Commons (see each photo's licence)"
+
+  osm:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: OpenStreetMap, 30 blocks
+        shell: bash
+        run: |
+          have=$(gh release view data --json assets -q '.assets[].name')
+          failed=""
+          while read -r code box; do
+            if grep -qx "$code.json.gz" <<< "$have"; then continue; fi
+            q="[out:json][timeout:900][maxsize:1073741824][bbox:$box];(node(if:count_tags()>0);way;relation[type~\"multipolygon|restriction|building\"];);out geom;"
+            ok=0
+            for try in 1 2 3; do
+              if curl -sSf --max-time 1200 -A "vic-map-downloader ($GH_REPO)" --data-urlencode "data=$q" -o "$code.json" https://overpass-api.de/api/interpreter \
+                 && python3 -c 'import json,sys; sys.exit("remark" in json.load(open(sys.argv[1])))' "$code.json"; then ok=1; break; fi
+              echo "$code attempt $try failed"; sleep 120
+            done
+            if [ $ok = 1 ]; then gzip -9 "$code.json" && gh release upload data "$code.json.gz" --clobber; else failed="$failed $code"; fi
+            rm -f "$code.json" "$code.json.gz"
+            sleep 30
+          done <<'LIST'
+          M01 -38.15,144.40,-37.90,144.70
+          M02 -38.15,144.70,-37.90,144.95
+          M03 -38.15,144.95,-37.90,145.20
+          M04 -38.15,145.20,-37.90,145.55
+          M05 -37.90,144.40,-37.70,144.70
+          M06 -37.90,144.70,-37.70,144.95
+          M07 -37.90,144.95,-37.70,145.20
+          M08 -37.90,145.20,-37.70,145.55
+          M09 -37.70,144.40,-37.45,144.70
+          M10 -37.70,144.70,-37.45,144.95
+          M11 -37.70,144.95,-37.45,145.20
+          M12 -37.70,145.20,-37.45,145.55
+          M13 -38.50,144.40,-38.15,144.70
+          M14 -38.50,144.70,-38.15,144.95
+          M15 -38.50,144.95,-38.15,145.20
+          M16 -38.50,145.20,-38.15,145.55
+          R01 -39.20,140.96,-38.50,144.40
+          R02 -39.20,144.40,-38.50,145.55
+          R03 -39.20,145.55,-38.50,148.00
+          R04 -38.50,140.96,-37.45,142.70
+          R05 -38.50,142.70,-37.45,144.40
+          R06 -38.50,145.55,-37.45,147.50
+          R07 -38.50,147.50,-37.45,150.00
+          R08 -37.45,140.96,-36.00,143.20
+          R09 -37.45,143.20,-36.00,145.20
+          R10 -37.45,145.20,-36.00,147.20
+          R11 -37.45,147.20,-36.00,150.00
+          R12 -36.00,140.96,-33.98,143.20
+          R13 -36.00,143.20,-33.98,145.20
+          R14 -36.00,145.20,-33.98,148.00
+          LIST
+          if [ -n "$failed" ]; then echo "Failed:$failed"; exit 1; fi
+
+  overture:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Overture buildings, places, roads and land
+        shell: bash
+        run: |
+          pip install overturemaps
+          for type in building building_part place segment connector infrastructure land_use water; do
+            f=overture_$type.parquet
+            overturemaps download --bbox=140.96,-39.20,150.00,-33.98 -f geoparquet --type=$type -o $f || { echo "::error::$type failed"; continue; }
+            if [ $(stat -c%s $f) -gt 1900000000 ]; then split -b 1900m $f $f.part; gh release upload data $f.part* --clobber
+            else gh release upload data $f --clobber; fi
+            rm -f $f*
+          done
+
+  vicmap:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Vicmap property boundaries, buildings and trees (greater Melbourne)
+        shell: bash
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gdal-bin
+          url=https://opendata.maps.vic.gov.au/geoserver/wfs
+          curl -sSf "$url?service=WFS&version=2.0.0&request=GetCapabilities" -o caps.xml
+          grep -oP '(?<=<Name>)open-data-platform:[^<]+' caps.xml > layers.txt
+          gh release upload data layers.txt --clobber
+          grep -E ':(parcel_view|[a-z_]*building[a-z_]*polygon[a-z_]*|[a-z_]*tree_urban[a-z_]*)$' layers.txt | while read -r layer; do
+            f=vicmap_${layer#*:}.gpkg
+            OGR_WFS_PAGE_SIZE=10000 OGR_WFS_PAGING_ALLOWED=ON timeout 100m ogr2ogr -f GPKG $f "WFS:$url" "$layer" -spat 144.4 -38.5 145.55 -37.45 -spat_srs EPSG:4326 || { echo "::error::$layer failed"; rm -f $f; continue; }
+            gzip $f
+            if [ $(stat -c%s $f.gz) -gt 1900000000 ]; then split -b 1900m $f.gz $f.gz.part; gh release upload data $f.gz.part* --clobber
+            else gh release upload data $f.gz --clobber; fi
+            rm -f $f*
+          done
+
+  terrain_transit:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Terrain height, City of Melbourne buildings, public transport
+        shell: bash
+        run: |
+          mkdir dem
+          for s in 34 35 36 37 38 39 40; do for e in 140 141 142 143 144 145 146 147 148 149; do
+            n=Copernicus_DSM_COG_10_S${s}_00_E${e}_00_DEM
+            curl -sSf -o dem/$n.tif https://copernicus-dem-30m.s3.amazonaws.com/$n/$n.tif || echo "no tile $s $e"
+          done; done
+          tar -cf elevation.tar dem && gh release upload data elevation.tar --clobber
+          curl -sSfL -o com_buildings.geojson https://data.melbourne.vic.gov.au/api/explore/v2.1/catalog/datasets/2023-building-footprints/exports/geojson \
+            && gzip -9 com_buildings.geojson && gh release upload data com_buildings.geojson.gz --clobber || echo "::error::city buildings failed"
+          curl -sSfL -o gtfs.zip https://opendata.transport.vic.gov.au/dataset/3f4e292e-7f8a-4ffe-831f-1953be0fe448/resource/8af7737c-5c9e-4022-aa98-911aa04370a7/download/gtfs.zip \
+            && gh release upload data gtfs.zip --clobber || echo "::error::transit failed"
+
+  textures:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Free material textures from ambientCG
+        shell: bash
+        run: |
+          mkdir tex
+          for q in Bricks PaintedWood Plaster RoofingTiles CorrugatedSteel Concrete Asphalt PavingStones Grass Ground Gravel Bark Fence Facade; do
+            curl -sSf -A "vic-map-downloader ($GH_REPO)" "https://ambientcg.com/api/v2/full_json?type=Material&q=$q&sort=Popular&limit=6" \
+              | python3 -c 'import json,sys; [print(a["assetId"]) for a in json.load(sys.stdin)["foundAssets"]]' > ids.txt || continue
+            while read -r id; do
+              curl -sSfL -o tex/$id.zip "https://ambientcg.com/get?file=${id}_1K-JPG.zip" || echo "skip $id"
+              sleep 1
+            done < ids.txt
+          done
+          tar -cf textures.tar tex && gh release upload data textures.tar --clobber
+
+  scans:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: City of Melbourne 3D scans
+        shell: bash
+        run: |
+          api=https://data.melbourne.vic.gov.au/api/explore/v2.1/catalog/datasets
+          for id in city-of-melbourne-3d-point-cloud-2018 city-of-melbourne-3d-textured-mesh-photomesh-2018; do
+            curl -sSf "$api/$id/attachments" -o list.json || { echo "::error::no list for $id"; continue; }
+            python3 -c 'import json; [print(a["href"]) for a in json.load(open("list.json")).get("attachments",[])]' > urls.txt
+            echo "$id: $(wc -l < urls.txt) files"
+            n=0
+            while read -r url; do
+              n=$((n+1)); f="$id-$n.zip"
+              curl -sSfL -o "$f" "$url" || { echo "::error::failed $url"; continue; }
+              if [ $(stat -c%s "$f") -gt 1900000000 ]; then split -b 1900m "$f" "$f.part"; gh release upload data "$f".part* --clobber
+              else gh release upload data "$f" --clobber; fi
+              rm -f "$f"*
+            done < urls.txt
+          done
+
+  photos:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Reference photos of notable buildings
+        shell: bash
+        run: |
+          cat > photos.py <<'PY'
+          import json, os, time, urllib.parse, urllib.request
+          UA = {'User-Agent': 'vic-map-downloader (' + os.environ['GH_REPO'] + ')'}
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120).read()
+          q = '''SELECT ?item ?itemLabel ?img ?loc ?height ?floors WHERE {
+            SERVICE wikibase:box { ?item wdt:P625 ?loc .
+              bd:serviceParam wikibase:cornerSouthWest "Point(140.96 -39.2)"^^geo:wktLiteral .
+              bd:serviceParam wikibase:cornerNorthEast "Point(150 -33.98)"^^geo:wktLiteral . }
+            ?item wdt:P18 ?img .
+            { ?item wdt:P2048 [] } UNION { ?item wdt:P84 [] } UNION { ?item wdt:P1435 [] } UNION { ?item wdt:P1101 [] }
+            OPTIONAL { ?item wdt:P2048 ?height } OPTIONAL { ?item wdt:P1101 ?floors }
+            SERVICE wikibase:label { bd:serviceParam wikibase:language "en" } }'''
+          rows = json.loads(get('https://query.wikidata.org/sparql?format=json&query=' + urllib.parse.quote(q)))['results']['bindings']
+          os.makedirs('photos', exist_ok=True)
+          done, out = set(), []
+          for r in rows:
+              r = {k: v['value'] for k, v in r.items()}
+              qid = r['item'].rsplit('/', 1)[1]
+              if qid in done: continue
+              done.add(qid); out.append(r)
+              try:
+                  open('photos/' + qid + '.jpg', 'wb').write(get(r['img'].replace('http://', 'https://') + '?width=1280'))
+              except Exception as e:
+                  print(qid, e)
+              time.sleep(1.5)
+          json.dump(out, open('photos/index.json', 'w'), indent=1)
+          print(len(out), 'buildings')
+          PY
+          python3 photos.py && tar -cf photos.tar photos && gh release upload data photos.tar --clobber
